@@ -8,6 +8,7 @@
 	const navItems = [
 		{ href: '/', label: 'Home' },
 		{ href: '/upload', label: 'Upload' },
+		{ href: '/categorize', label: 'Categorize' },
 		{ href: '/vendors', label: 'Vendors' },
 		{ href: '/reports', label: 'Reports' }
 	];

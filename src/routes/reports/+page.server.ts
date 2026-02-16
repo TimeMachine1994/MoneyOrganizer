@@ -1,12 +1,13 @@
 import type { PageServerLoad } from './$types';
 import { db } from '$lib/server/db';
 import {
-	transactions,
+	accounts,
 	vendors,
-	vendorCategories,
-	irsCategories,
-	csvUploads
+	csvUploads,
+	journalEntries,
+	lineItems
 } from '$lib/server/db/schema';
+import { eq } from 'drizzle-orm';
 
 interface VendorRow {
 	name: string;
@@ -23,22 +24,17 @@ interface CategoryRow {
 }
 
 export const load: PageServerLoad = async () => {
-	const allTransactions = await db.select().from(transactions);
+	const allAccounts = await db.select().from(accounts);
 	const allVendors = await db.select().from(vendors);
-	const allMappings = await db.select().from(vendorCategories);
-	const allCategories = await db.select().from(irsCategories);
-
-	// Build lookup maps
-	const vendorMap = new Map(allVendors.map((v) => [v.id, v]));
-	const categoryByVendor = new Map<string, string>();
-	for (const m of allMappings) {
-		categoryByVendor.set(m.vendorId, m.categoryId);
-	}
-	const categoryMap = new Map(allCategories.map((c) => [c.id, c]));
-
 	const allUploads = await db.select().from(csvUploads).orderBy(csvUploads.uploadedAt);
+	const allEntries = await db.select().from(journalEntries);
+	const allLineItems = await db.select().from(lineItems);
 
-	// Nested aggregation: category → vendors → totals
+	const accountMap = new Map(allAccounts.map((a) => [a.id, a]));
+	const vendorMap = new Map(allVendors.map((v) => [v.id, v]));
+	const entryMap = new Map(allEntries.map((e) => [e.id, e]));
+
+	// Nested aggregation: account (category) → vendors → totals
 	const catData = new Map<string, CategoryRow>();
 
 	// Per-upload vendor grouping
@@ -52,23 +48,45 @@ export const load: PageServerLoad = async () => {
 	let totalExpenses = 0;
 	let businessTotal = 0;
 	let personalTotal = 0;
+	let totalTransactions = 0;
 
-	for (const txn of allTransactions) {
-		const vendor = txn.vendorId ? vendorMap.get(txn.vendorId) : null;
-		const categoryId = txn.vendorId ? categoryByVendor.get(txn.vendorId) : null;
-		const category = categoryId ? categoryMap.get(categoryId) : null;
-		const catName = category?.name ?? 'Uncategorized';
-		const catType = category?.type ?? 'both';
+	// Process line items (skip bank-side entries — those without a memo/vendor)
+	for (const item of allLineItems) {
+		const account = accountMap.get(item.accountId);
+		if (!account) continue;
+
+		// Skip asset accounts (bank side of double entry)
+		if (account.accountType === 'asset') continue;
+
+		const entry = entryMap.get(item.journalEntryId);
+		if (!entry) continue;
+
+		const absAmount = Math.abs(item.amount);
+		const vendor = item.vendorId ? vendorMap.get(item.vendorId) : null;
 		const vendorName = vendor?.name ?? 'Unknown';
+		const catName = account.name;
+		const catType = account.accountType; // 'expense', 'income', 'equity', etc.
 
-		if (txn.type === 'credit') {
-			totalIncome += txn.amount;
-		} else {
-			totalExpenses += txn.amount;
+		if (account.accountType === 'income') {
+			totalIncome += absAmount;
+		} else if (account.accountType === 'expense') {
+			totalExpenses += absAmount;
 		}
 
-		if (catType === 'business') businessTotal += txn.amount;
-		else if (catType === 'personal') personalTotal += txn.amount;
+		// Simple business/personal heuristic based on account name
+		const nameLower = catName.toLowerCase();
+		if (nameLower.includes('business') || nameLower.includes('(business)')) {
+			businessTotal += absAmount;
+		} else if (
+			account.accountType === 'expense' &&
+			!nameLower.includes('business') &&
+			!nameLower.includes('transfer') &&
+			!nameLower.includes('uncategorized')
+		) {
+			personalTotal += absAmount;
+		}
+
+		totalTransactions++;
 
 		// Category aggregation with nested vendors
 		let catRow = catData.get(catName);
@@ -76,7 +94,7 @@ export const load: PageServerLoad = async () => {
 			catRow = { name: catName, type: catType, total: 0, count: 0, vendors: [] };
 			catData.set(catName, catRow);
 		}
-		catRow.total += txn.amount;
+		catRow.total += absAmount;
 		catRow.count += 1;
 
 		let vendorInCat = catRow.vendors.find((v) => v.name === vendorName);
@@ -84,19 +102,22 @@ export const load: PageServerLoad = async () => {
 			vendorInCat = { name: vendorName, total: 0, count: 0 };
 			catRow.vendors.push(vendorInCat);
 		}
-		vendorInCat.total += txn.amount;
+		vendorInCat.total += absAmount;
 		vendorInCat.count += 1;
 
 		// Per-upload vendor aggregation
-		const uploadMap = uploadVendorData.get(txn.csvUploadId);
-		if (uploadMap) {
-			let vRow = uploadMap.get(vendorName);
-			if (!vRow) {
-				vRow = { name: vendorName, categoryName: catName, categoryType: catType, total: 0, count: 0 };
-				uploadMap.set(vendorName, vRow);
+		const uploadId = entry.csvUploadId;
+		if (uploadId) {
+			const uploadMap = uploadVendorData.get(uploadId);
+			if (uploadMap) {
+				let vRow = uploadMap.get(vendorName);
+				if (!vRow) {
+					vRow = { name: vendorName, categoryName: catName, categoryType: catType, total: 0, count: 0 };
+					uploadMap.set(vendorName, vRow);
+				}
+				vRow.total += absAmount;
+				vRow.count += 1;
 			}
-			vRow.total += txn.amount;
-			vRow.count += 1;
 		}
 	}
 
@@ -128,10 +149,10 @@ export const load: PageServerLoad = async () => {
 		totalExpenses,
 		businessTotal,
 		personalTotal,
-		totalTransactions: allTransactions.length,
+		totalTransactions,
 		totalVendors: allVendors.length,
 		categoryReport,
 		vendorsByUpload,
-		hasData: allTransactions.length > 0
+		hasData: totalTransactions > 0
 	};
 };

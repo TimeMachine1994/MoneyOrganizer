@@ -2,14 +2,49 @@ import type { Actions, PageServerLoad } from './$types';
 import { fail } from '@sveltejs/kit';
 import { parse } from 'csv-parse/sync';
 import { db } from '$lib/server/db';
-import { csvUploads, transactions, vendors, irsCategories, vendorCategories } from '$lib/server/db/schema';
-import { extractVendors, categorizeVendors } from '$lib/server/llm';
+import { csvUploads, vendors, accounts, journalEntries, lineItems } from '$lib/server/db/schema';
+import { extractVendorsAndCategorize } from '$lib/server/llm';
+import { createJournalEntry } from '$lib/server/db/helpers';
 import { eq } from 'drizzle-orm';
 
 export const load: PageServerLoad = async () => {
 	const uploads = await db.select().from(csvUploads).orderBy(csvUploads.uploadedAt);
 	return { uploads };
 };
+
+/** Get or create a bank (asset) account for the given filename */
+async function getOrCreateBankAccount(filename: string): Promise<string> {
+	const accountName = `Bank - ${filename}`;
+	const [existing] = await db
+		.select()
+		.from(accounts)
+		.where(eq(accounts.name, accountName));
+	if (existing) return existing.id;
+
+	// Find Assets parent
+	const [assetsParent] = await db
+		.select()
+		.from(accounts)
+		.where(eq(accounts.name, 'Assets'));
+
+	const [created] = await db
+		.insert(accounts)
+		.values({
+			name: accountName,
+			accountType: 'asset',
+			isPlaceholder: 0,
+			parentId: assetsParent?.id ?? null,
+			description: `Bank account for ${filename}`
+		})
+		.returning();
+	return created.id;
+}
+
+/** Get all non-placeholder account names for LLM categorization */
+async function getLeafAccountNames(): Promise<string[]> {
+	const all = await db.select().from(accounts);
+	return all.filter((a) => a.isPlaceholder === 0).map((a) => a.name);
+}
 
 export const actions: Actions = {
 	preview: async ({ request }) => {
@@ -67,14 +102,14 @@ export const actions: Actions = {
 		}
 
 		const dataRows = records.slice(1).filter((row) => row.length > Math.max(dateCol, descCol, amountCol));
-
 		console.log(`[Upload] Parsing "${filename}" — ${dataRows.length} data rows`);
 
-		// 1. Create upload record
+		// 1. Create upload record + bank account
 		const [upload] = await db.insert(csvUploads).values({ filename }).returning();
+		const bankAccountId = await getOrCreateBankAccount(filename);
 
-		// 2. Insert transactions
-		const txnValues = dataRows.map((row) => {
+		// 2. Parse rows into structured data
+		const parsedRows = dataRows.map((row) => {
 			const rawAmount = row[amountCol].replace(/[^0-9.\-]/g, '');
 			const amount = Math.abs(parseFloat(rawAmount) || 0);
 			let type: 'debit' | 'credit' = 'debit';
@@ -87,7 +122,6 @@ export const actions: Actions = {
 			}
 
 			return {
-				csvUploadId: upload.id,
 				date: row[dateCol].trim(),
 				rawDescription: row[descCol].trim(),
 				amount,
@@ -95,38 +129,61 @@ export const actions: Actions = {
 			};
 		});
 
-		if (txnValues.length === 0) {
+		if (parsedRows.length === 0) {
 			return fail(400, { error: 'No valid transaction rows found.' });
 		}
 
-		await db.insert(transactions).values(txnValues);
-		console.log(`[Upload] Inserted ${txnValues.length} transactions`);
+		// 3. Call Gemini to extract vendors + suggest accounts (single LLM call)
+		const descriptions = parsedRows.map((r) => r.rawDescription);
+		const accountNames = await getLeafAccountNames();
+		console.log(`[Upload] Sending ${descriptions.length} descriptions to Gemini...`);
+		const extractions = await extractVendorsAndCategorize(descriptions, accountNames);
+		console.log(`[Upload] Gemini returned ${extractions.length} extractions`);
 
-		// 3. Extract vendor names via LLM
-		console.log(`[Upload] Sending ${txnValues.length} descriptions to Gemini for vendor extraction...`);
-		const descriptions = txnValues.map((t) => t.rawDescription);
-		const vendorExtractions = await extractVendors(descriptions);
-		console.log(`[Upload] Gemini returned ${vendorExtractions.length} vendor extractions`);
+		// Build extraction lookup: raw description → extraction
+		const extractionMap = new Map(extractions.map((e) => [e.raw, e]));
 
-		// 4. Upsert vendors and link transactions
+		// 4. Upsert vendors and set defaultAccountId
 		const existingVendors = await db.select().from(vendors);
 		const vendorMap = new Map(existingVendors.map((v) => [v.name.toLowerCase(), v]));
+		let allAccounts = await db.select().from(accounts);
+		let accountByName = new Map(allAccounts.map((a) => [a.name.toLowerCase(), a]));
 
-		const insertedTxns = await db
-			.select()
-			.from(transactions)
-			.where(eq(transactions.csvUploadId, upload.id));
+		// Auto-create expense accounts suggested by the LLM if they don't exist
+		const expensesParent = allAccounts.find((a) => a.name === 'Expenses');
+		const incomeParent = allAccounts.find((a) => a.name === 'Income');
+		const suggestedNames = new Set(extractions.map((e) => e.account));
+		for (const name of suggestedNames) {
+			if (!accountByName.has(name.toLowerCase())) {
+				const isIncome = name.toLowerCase().includes('income') || name.toLowerCase().includes('deposit') || name.toLowerCase().includes('transfer') || name.toLowerCase().includes('refund');
+				const parent = isIncome ? incomeParent : expensesParent;
+				await db.insert(accounts).values({
+					name,
+					accountType: isIncome ? 'income' : 'expense',
+					parentId: parent?.id ?? null,
+					isPlaceholder: 0,
+					description: 'Auto-created from AI suggestion'
+				}).onConflictDoNothing();
+			}
+		}
+		// Refresh account map after auto-creation
+		allAccounts = await db.select().from(accounts);
+		accountByName = new Map(allAccounts.map((a) => [a.name.toLowerCase(), a]));
 
-		for (const extraction of vendorExtractions) {
+		for (const extraction of extractions) {
 			const vendorNameLower = extraction.vendor.toLowerCase();
 			let vendor = vendorMap.get(vendorNameLower);
 
 			if (!vendor) {
+				// Find the suggested account
+				const suggestedAccount = accountByName.get(extraction.account.toLowerCase());
+
 				const [newVendor] = await db
 					.insert(vendors)
 					.values({
 						name: extraction.vendor,
-						rawPatterns: JSON.stringify([extraction.raw])
+						rawPatterns: JSON.stringify([extraction.raw]),
+						defaultAccountId: suggestedAccount?.id ?? null
 					})
 					.onConflictDoNothing()
 					.returning();
@@ -135,7 +192,6 @@ export const actions: Actions = {
 					vendor = newVendor;
 					vendorMap.set(vendorNameLower, vendor);
 				} else {
-					// Already existed (race condition), fetch it
 					const [existing] = await db
 						.select()
 						.from(vendors)
@@ -143,7 +199,6 @@ export const actions: Actions = {
 					if (existing) {
 						vendor = existing;
 						vendorMap.set(vendorNameLower, vendor);
-						// Append raw pattern
 						const patterns: string[] = JSON.parse(existing.rawPatterns);
 						if (!patterns.includes(extraction.raw)) {
 							patterns.push(extraction.raw);
@@ -164,61 +219,70 @@ export const actions: Actions = {
 						.set({ rawPatterns: JSON.stringify(patterns) })
 						.where(eq(vendors.id, vendor.id));
 				}
-			}
-
-			if (vendor) {
-				// Link matching transactions to this vendor
-				const matchingTxns = insertedTxns.filter(
-					(t) => t.rawDescription === extraction.raw
-				);
-				for (const txn of matchingTxns) {
-					await db
-						.update(transactions)
-						.set({ vendorId: vendor.id })
-						.where(eq(transactions.id, txn.id));
+				// Update defaultAccountId if vendor didn't have one
+				if (!vendor.defaultAccountId) {
+					const suggestedAccount = accountByName.get(extraction.account.toLowerCase());
+					if (suggestedAccount) {
+						await db
+							.update(vendors)
+							.set({ defaultAccountId: suggestedAccount.id })
+							.where(eq(vendors.id, vendor.id));
+					}
 				}
 			}
 		}
-		console.log(`[Upload] Vendors linked to transactions`);
+		console.log(`[Upload] Vendors upserted with AI-suggested accounts`);
 
-		// 5. Categorize new vendors that don't have categories yet
+		// 5. Create journal entries (double-entry)
+		// Refresh vendor map after inserts
 		const allVendorsNow = await db.select().from(vendors);
-		const existingMappings = await db.select().from(vendorCategories);
-		const mappedVendorIds = new Set(existingMappings.map((m) => m.vendorId));
-		const uncategorizedVendors = allVendorsNow.filter((v) => !mappedVendorIds.has(v.id));
+		const vendorByName = new Map(allVendorsNow.map((v) => [v.name.toLowerCase(), v]));
 
-		if (uncategorizedVendors.length > 0) {
-			console.log(`[Upload] Categorizing ${uncategorizedVendors.length} new vendors via Gemini...`);
-			const allCategories = await db.select().from(irsCategories);
-			const categoryNames = allCategories.map((c) => c.name);
-			const vendorNames = uncategorizedVendors.map((v) => v.name);
+		// Find fallback "Uncategorized" expense account
+		const uncatAccount = accountByName.get('uncategorized');
+		const depositsAccount = accountByName.get('deposits');
 
-			const categorizations = await categorizeVendors(vendorNames, categoryNames);
-			console.log(`[Upload] Gemini returned ${categorizations.length} categorizations`);
+		let entryCount = 0;
+		for (const row of parsedRows) {
+			const extraction = extractionMap.get(row.rawDescription);
+			const vendorName = extraction?.vendor ?? row.rawDescription;
+			const vendor = vendorByName.get(vendorName.toLowerCase());
 
-			for (const cat of categorizations) {
-				const vendor = uncategorizedVendors.find(
-					(v) => v.name.toLowerCase() === cat.vendor.toLowerCase()
-				);
-				const category = allCategories.find(
-					(c) => c.name.toLowerCase() === cat.category.toLowerCase()
-				);
-				if (vendor && category) {
-					await db.insert(vendorCategories).values({
-						vendorId: vendor.id,
-						categoryId: category.id
-					});
-				}
+			// Determine the expense/income account
+			let targetAccountId: string;
+			if (vendor?.defaultAccountId) {
+				targetAccountId = vendor.defaultAccountId;
+			} else if (extraction) {
+				const acct = accountByName.get(extraction.account.toLowerCase());
+				targetAccountId = acct?.id ?? uncatAccount?.id ?? bankAccountId;
+			} else {
+				targetAccountId = row.type === 'credit'
+					? (depositsAccount?.id ?? uncatAccount?.id ?? bankAccountId)
+					: (uncatAccount?.id ?? bankAccountId);
 			}
-		} else {
-			console.log(`[Upload] All vendors already categorized, skipping LLM call`);
+
+			// Double-entry: debit one side, credit the other
+			if (row.type === 'debit') {
+				// Expense: debit expense account (+), credit bank account (-)
+				await createJournalEntry(row.date, row.rawDescription, [
+					{ accountId: targetAccountId, amount: row.amount, vendorId: vendor?.id ?? null, memo: row.rawDescription },
+					{ accountId: bankAccountId, amount: -row.amount }
+				], upload.id);
+			} else {
+				// Income: debit bank account (+), credit income account (-)
+				await createJournalEntry(row.date, row.rawDescription, [
+					{ accountId: bankAccountId, amount: row.amount },
+					{ accountId: targetAccountId, amount: -row.amount, vendorId: vendor?.id ?? null, memo: row.rawDescription }
+				], upload.id);
+			}
+			entryCount++;
 		}
 
-		console.log(`[Upload] ✅ Done! ${txnValues.length} transactions, ${vendorExtractions.length} vendors`);
+		console.log(`[Upload] ✅ Done! ${entryCount} journal entries, ${extractions.length} vendors extracted`);
 		return {
 			success: true,
-			transactionCount: txnValues.length,
-			vendorCount: vendorExtractions.length
+			transactionCount: entryCount,
+			vendorCount: new Set(extractions.map((e) => e.vendor)).size
 		};
 	},
 
@@ -228,8 +292,21 @@ export const actions: Actions = {
 
 		if (!uploadId) return fail(400, { error: 'Missing upload ID.' });
 
-		console.log(`[Upload] Deleting upload ${uploadId} and its transactions`);
-		await db.delete(transactions).where(eq(transactions.csvUploadId, uploadId));
+		console.log(`[Upload] Deleting upload ${uploadId} and its journal entries`);
+
+		// Find all journal entries for this upload
+		const entries = await db
+			.select()
+			.from(journalEntries)
+			.where(eq(journalEntries.csvUploadId, uploadId));
+
+		// Delete line items for each entry
+		for (const entry of entries) {
+			await db.delete(lineItems).where(eq(lineItems.journalEntryId, entry.id));
+		}
+
+		// Delete journal entries and upload
+		await db.delete(journalEntries).where(eq(journalEntries.csvUploadId, uploadId));
 		await db.delete(csvUploads).where(eq(csvUploads.id, uploadId));
 
 		return { deleted: true };
@@ -243,34 +320,41 @@ export const actions: Actions = {
 
 		console.log(`[Upload] Re-categorizing upload ${uploadId}...`);
 
-		const uploadTxns = await db
+		// Get all line items for this upload's journal entries
+		const entries = await db
 			.select()
-			.from(transactions)
-			.where(eq(transactions.csvUploadId, uploadId));
+			.from(journalEntries)
+			.where(eq(journalEntries.csvUploadId, uploadId));
 
-		if (uploadTxns.length === 0) {
-			return fail(400, { error: 'No transactions found for this upload.' });
+		if (entries.length === 0) {
+			return fail(400, { error: 'No journal entries found for this upload.' });
 		}
 
-		// Re-extract vendors
-		const descriptions = uploadTxns.map((t) => t.rawDescription);
-		console.log(`[Upload] Re-extracting vendors for ${descriptions.length} transactions...`);
-		const vendorExtractions = await extractVendors(descriptions);
-		console.log(`[Upload] Gemini returned ${vendorExtractions.length} vendor extractions`);
+		// Collect unique descriptions (memos) from entries
+		const descriptions = [...new Set(entries.map((e) => e.memo))];
+		const accountNames = await getLeafAccountNames();
 
+		console.log(`[Upload] Re-extracting vendors for ${descriptions.length} descriptions...`);
+		const extractions = await extractVendorsAndCategorize(descriptions, accountNames);
+		console.log(`[Upload] Gemini returned ${extractions.length} extractions`);
+
+		const allAccounts = await db.select().from(accounts);
+		const accountByName = new Map(allAccounts.map((a) => [a.name.toLowerCase(), a]));
 		const existingVendors = await db.select().from(vendors);
 		const vendorMap = new Map(existingVendors.map((v) => [v.name.toLowerCase(), v]));
 
-		for (const extraction of vendorExtractions) {
+		for (const extraction of extractions) {
 			const vendorNameLower = extraction.vendor.toLowerCase();
 			let vendor = vendorMap.get(vendorNameLower);
+			const suggestedAccount = accountByName.get(extraction.account.toLowerCase());
 
 			if (!vendor) {
 				const [newVendor] = await db
 					.insert(vendors)
 					.values({
 						name: extraction.vendor,
-						rawPatterns: JSON.stringify([extraction.raw])
+						rawPatterns: JSON.stringify([extraction.raw]),
+						defaultAccountId: suggestedAccount?.id ?? null
 					})
 					.onConflictDoNothing()
 					.returning();
@@ -290,45 +374,31 @@ export const actions: Actions = {
 				}
 			}
 
-			if (vendor) {
-				const matchingTxns = uploadTxns.filter(
-					(t) => t.rawDescription === extraction.raw
-				);
-				for (const txn of matchingTxns) {
-					await db
-						.update(transactions)
-						.set({ vendorId: vendor.id })
-						.where(eq(transactions.id, txn.id));
-				}
+			// Update vendor's defaultAccountId
+			if (vendor && suggestedAccount) {
+				await db
+					.update(vendors)
+					.set({ defaultAccountId: suggestedAccount.id })
+					.where(eq(vendors.id, vendor.id));
 			}
-		}
 
-		// Re-categorize uncategorized vendors
-		const allVendorsNow = await db.select().from(vendors);
-		const existingMappings = await db.select().from(vendorCategories);
-		const mappedVendorIds = new Set(existingMappings.map((m) => m.vendorId));
-		const uncategorizedVendors = allVendorsNow.filter((v) => !mappedVendorIds.has(v.id));
-
-		if (uncategorizedVendors.length > 0) {
-			console.log(`[Upload] Re-categorizing ${uncategorizedVendors.length} vendors...`);
-			const allCategories = await db.select().from(irsCategories);
-			const categoryNames = allCategories.map((c) => c.name);
-			const vendorNames = uncategorizedVendors.map((v) => v.name);
-
-			const categorizations = await categorizeVendors(vendorNames, categoryNames);
-
-			for (const cat of categorizations) {
-				const vendor = uncategorizedVendors.find(
-					(v) => v.name.toLowerCase() === cat.vendor.toLowerCase()
-				);
-				const category = allCategories.find(
-					(c) => c.name.toLowerCase() === cat.category.toLowerCase()
-				);
-				if (vendor && category) {
-					await db.insert(vendorCategories).values({
-						vendorId: vendor.id,
-						categoryId: category.id
-					});
+			// Update line items: set vendorId on matching entries
+			if (vendor) {
+				const matchingEntries = entries.filter((e) => e.memo === extraction.raw);
+				for (const entry of matchingEntries) {
+					// Update vendor on all non-bank line items for this entry
+					const items = await db
+						.select()
+						.from(lineItems)
+						.where(eq(lineItems.journalEntryId, entry.id));
+					for (const item of items) {
+						if (item.memo) {
+							await db
+								.update(lineItems)
+								.set({ vendorId: vendor.id })
+								.where(eq(lineItems.id, item.id));
+						}
+					}
 				}
 			}
 		}
@@ -338,12 +408,19 @@ export const actions: Actions = {
 	},
 
 	clearAll: async () => {
-		console.log(`[Upload] Clearing all transaction data...`);
-		await db.delete(vendorCategories);
-		await db.delete(transactions);
+		console.log(`[Upload] Clearing all data...`);
+		await db.delete(lineItems);
+		await db.delete(journalEntries);
 		await db.delete(vendors);
 		await db.delete(csvUploads);
-		console.log(`[Upload] ✅ All data cleared. IRS categories preserved.`);
+		// Remove bank accounts (auto-created asset accounts)
+		const bankAccounts = await db.select().from(accounts);
+		for (const acct of bankAccounts) {
+			if (acct.name.startsWith('Bank - ')) {
+				await db.delete(accounts).where(eq(accounts.id, acct.id));
+			}
+		}
+		console.log(`[Upload] ✅ All data cleared. Chart of Accounts preserved.`);
 		return { cleared: true };
 	}
 };

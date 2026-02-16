@@ -1,6 +1,6 @@
 import { createClient } from '@libsql/client';
 import { drizzle } from 'drizzle-orm/libsql';
-import { vendors, vendorCategories, irsCategories } from './schema';
+import { vendors, accounts } from './schema';
 import { eq } from 'drizzle-orm';
 
 const client = createClient({ url: 'file:local.db' });
@@ -20,20 +20,15 @@ const SUB_KEYWORDS = [
 ];
 
 async function remapSubscriptions() {
-	// First, update the Subscriptions category type to 'business'
-	const allCategories = await db.select().from(irsCategories);
-	const subsCat = allCategories.find((c) => c.name === 'Subscriptions');
-	if (!subsCat) {
-		console.error('Could not find "Subscriptions" category');
+	// Find the "Subscriptions" account
+	const allAccounts = await db.select().from(accounts);
+	const subsAccount = allAccounts.find((a) => a.name === 'Subscriptions');
+	if (!subsAccount) {
+		console.error('Could not find "Subscriptions" account');
 		return;
 	}
 
-	// Change type to business
-	await db.update(irsCategories).set({ type: 'business' }).where(eq(irsCategories.id, subsCat.id));
-	console.log(`Updated "Subscriptions" category type to "business"`);
-
 	const allVendors = await db.select().from(vendors);
-	const allMappings = await db.select().from(vendorCategories);
 
 	let updated = 0;
 
@@ -42,32 +37,23 @@ async function remapSubscriptions() {
 
 		const isSub = SUB_KEYWORDS.some((kw) => nameLower.includes(kw));
 
-		// Also catch vendors already mapped to personal Subscriptions
-		const currentMapping = allMappings.find((m) => m.vendorId === vendor.id);
-		const isAlreadySubs = currentMapping && currentMapping.categoryId === subsCat.id;
-
-		if (isAlreadySubs) {
-			// Already correct category, skip
+		// Already mapped to Subscriptions?
+		if (vendor.defaultAccountId === subsAccount.id) {
 			continue;
 		}
 
 		if (isSub) {
-			// Delete old mapping if exists
-			if (currentMapping) {
-				await db.delete(vendorCategories).where(eq(vendorCategories.id, currentMapping.id));
-			}
+			await db
+				.update(vendors)
+				.set({ defaultAccountId: subsAccount.id })
+				.where(eq(vendors.id, vendor.id));
 
-			await db.insert(vendorCategories).values({
-				vendorId: vendor.id,
-				categoryId: subsCat.id
-			});
-
-			console.log(`  [remapped] ${vendor.name} → Subscriptions (business)`);
+			console.log(`  [remapped] ${vendor.name} → Subscriptions`);
 			updated++;
 		}
 	}
 
-	console.log(`\nDone! Remapped ${updated} vendors to "Subscriptions" (business).`);
+	console.log(`\nDone! Remapped ${updated} vendors to "Subscriptions".`);
 }
 
 remapSubscriptions().catch(console.error);

@@ -1,6 +1,6 @@
 import { createClient } from '@libsql/client';
 import { drizzle } from 'drizzle-orm/libsql';
-import { vendors, vendorCategories, irsCategories } from './schema';
+import { vendors, accounts } from './schema';
 import { eq } from 'drizzle-orm';
 
 const client = createClient({ url: 'file:local.db' });
@@ -21,19 +21,18 @@ const FOOD_KEYWORDS = [
 const WINE_KEYWORDS = ['wine', 'winery', 'vineyard', 'liquor', 'spirits'];
 
 async function remapFood() {
-	// Find the "Meals (Business)" category
-	const allCategories = await db.select().from(irsCategories);
-	const mealsBiz = allCategories.find((c) => c.name === 'Meals (Business)');
+	// Find the "Meals (Business)" account
+	const allAccounts = await db.select().from(accounts);
+	const mealsBiz = allAccounts.find((a) => a.name === 'Meals (Business)');
 	if (!mealsBiz) {
-		console.error('Could not find "Meals (Business)" category');
+		console.error('Could not find "Meals (Business)" account');
 		return;
 	}
 
-	const diningOut = allCategories.find((c) => c.name === 'Dining Out');
-	const groceries = allCategories.find((c) => c.name === 'Groceries');
+	const diningOut = allAccounts.find((a) => a.name === 'Dining Out');
 
 	const allVendors = await db.select().from(vendors);
-	const allMappings = await db.select().from(vendorCategories);
+	const accountMap = new Map(allAccounts.map((a) => [a.id, a]));
 
 	let updated = 0;
 
@@ -49,26 +48,20 @@ async function remapFood() {
 		// Check if this is a food/vending vendor
 		const isFood = FOOD_KEYWORDS.some((kw) => nameLower.includes(kw));
 
-		// Also re-map vendors currently in "Dining Out" or "Groceries" (non-wine)
-		const currentMapping = allMappings.find((m) => m.vendorId === vendor.id);
-		const isCurrentlyDining = currentMapping && diningOut && currentMapping.categoryId === diningOut.id;
+		// Also re-map vendors currently in "Dining Out"
+		const currentAccount = vendor.defaultAccountId ? accountMap.get(vendor.defaultAccountId) : null;
+		const isCurrentlyDining = currentAccount && diningOut && currentAccount.id === diningOut.id;
 
 		if (isFood || isCurrentlyDining) {
 			// Already mapped to Meals (Business)?
-			if (currentMapping && currentMapping.categoryId === mealsBiz.id) {
+			if (vendor.defaultAccountId === mealsBiz.id) {
 				continue;
 			}
 
-			// Delete old mapping if exists
-			if (currentMapping) {
-				await db.delete(vendorCategories).where(eq(vendorCategories.id, currentMapping.id));
-			}
-
-			// Insert new mapping
-			await db.insert(vendorCategories).values({
-				vendorId: vendor.id,
-				categoryId: mealsBiz.id
-			});
+			await db
+				.update(vendors)
+				.set({ defaultAccountId: mealsBiz.id })
+				.where(eq(vendors.id, vendor.id));
 
 			console.log(`  [remapped] ${vendor.name} → Meals (Business)`);
 			updated++;

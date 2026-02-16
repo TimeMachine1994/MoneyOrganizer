@@ -35,7 +35,8 @@ export const vendors = sqliteTable('vendors', {
 	name: text('name').notNull().unique(),
 	rawPatterns: text('raw_patterns').notNull().default('[]'),
 	defaultAccountId: text('default_account_id')
-		.references(() => accounts.id)
+		.references(() => accounts.id),
+	confirmed: integer('confirmed').notNull().default(0)
 });
 
 // ── Journal Entries ───────────────────────────────────────────────────

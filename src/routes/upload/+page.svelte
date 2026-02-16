@@ -39,6 +39,7 @@
 			<p class="font-semibold">Upload processed successfully!</p>
 			<p>{form.transactionCount} transactions imported, {form.vendorCount} vendors identified.</p>
 			<div class="mt-3 flex gap-3">
+				<a href="/categorize" class="rounded-lg bg-emerald-600 px-4 py-1.5 text-sm font-semibold text-white hover:bg-emerald-700">Categorize Now →</a>
 				<a href="/vendors" class="text-green-800 underline hover:text-green-900">Review Vendors →</a>
 				<a href="/reports" class="text-green-800 underline hover:text-green-900">View Reports →</a>
 			</div>
@@ -237,9 +238,9 @@
 										<form
 											method="POST"
 											action="?/deleteUpload"
-											use:enhance={() => {
-												if (!confirm('Delete this upload and all its transactions?')) {
-													return ({ cancel }) => cancel();
+											use:enhance={({ cancel }) => {
+												if (!confirm('Delete this upload and all its journal entries?')) {
+													cancel();
 												}
 											}}
 										>
@@ -266,9 +267,9 @@
 		<form
 			method="POST"
 			action="?/clearAll"
-			use:enhance={() => {
-				if (!confirm('This will delete ALL uploads, transactions, and vendors. Are you sure?')) {
-					return ({ cancel }) => cancel();
+			use:enhance={({ cancel }) => {
+				if (!confirm('This will delete ALL uploads, journal entries, and vendors. Are you sure?')) {
+					cancel();
 				}
 			}}
 		>
@@ -278,7 +279,7 @@
 			>
 				Clear All Data
 			</button>
-			<p class="mt-1 text-xs text-gray-400">Removes all uploads, transactions, and vendors. IRS categories are preserved.</p>
+			<p class="mt-1 text-xs text-gray-400">Removes all uploads, journal entries, and vendors. Chart of Accounts is preserved.</p>
 		</form>
 	</div>
 </div>
